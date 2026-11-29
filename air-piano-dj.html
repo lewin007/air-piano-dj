@@ -1,0 +1,453 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Air Piano & Air DJ</title>
+<link href="https://fonts.googleapis.com/css2?family=Baloo+2:wght@500;800&display=swap" rel="stylesheet">
+<style>
+  :root { --bg:#0f0b1f; --panel:#1c1536; --ink:#fff; --muted:#b4a9d8; --accent:#ffcf3f; --hot:#ff4f8b; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.4 "Baloo 2", system-ui, sans-serif;
+         min-height:100vh; display:flex; flex-direction:column; align-items:center; }
+  h1 { margin:14px 0 2px; font-size:clamp(26px,4vw,40px); font-weight:800; }
+  .bar { display:flex; flex-wrap:wrap; gap:8px; align-items:center; justify-content:center; margin:8px 12px 12px; }
+  .tabs { display:flex; background:var(--panel); border-radius:999px; padding:4px; }
+  .tabs button { background:none; color:var(--muted); }
+  .tabs button.on { background:var(--accent); color:#1a1200; }
+  button, select { font:inherit; font-weight:800; font-size:16px; padding:8px 18px; border:0; border-radius:999px;
+                   background:var(--panel); color:var(--ink); cursor:pointer; min-height:40px; }
+  button.big { font-size:20px; padding:12px 30px; background:var(--accent); color:#1a1200; }
+  button:disabled { opacity:.5; cursor:wait; }
+  .hide { display:none !important; }
+  .stage { position:relative; width:min(96vw, 1100px); aspect-ratio:4/3; background:#000; border-radius:18px;
+           overflow:hidden; box-shadow:0 10px 40px #0009; }
+  canvas { position:absolute; inset:0; width:100%; height:100%; }
+  video { display:none; }
+  .overlay { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center;
+             gap:12px; background:#0f0b1fee; text-align:center; padding:20px; z-index:2; }
+  #status { color:var(--muted); max-width:460px; }
+  .help { width:min(96vw,1100px); color:var(--muted); margin:12px 0 28px; display:grid; gap:4px; }
+  .help b { color:var(--ink); }
+  #bpm { min-width:90px; text-align:center; font-weight:800; }
+</style>
+</head>
+<body>
+<h1>Air Piano &amp; Air DJ</h1>
+
+<div class="bar">
+  <div class="tabs">
+    <button id="tabPiano" class="on">🎹 Air Piano</button>
+    <button id="tabDJ">🎧 Air DJ</button>
+  </div>
+  <span id="pianoOpts">
+    <select id="instrument">
+      <option value="piano">Piano</option>
+      <option value="oud">Oud (plucked)</option>
+      <option value="synth">Synth</option>
+    </select>
+    <select id="scale">
+      <option value="chromatic">Normal keyboard</option>
+      <option value="hijaz">Maqam Hijaz</option>
+      <option value="rast">Maqam Rast (quarter tones)</option>
+    </select>
+  </span>
+  <span id="djOpts" class="hide">
+    <button id="play">⏸ Pause</button>
+    <button id="slower">−</button><span id="bpm">124 BPM</span><button id="faster">+</button>
+  </span>
+</div>
+
+<div class="stage">
+  <video id="video" playsinline muted></video>
+  <canvas id="canvas"></canvas>
+  <div class="overlay" id="overlay">
+    <div style="font-size:60px">🎹🖐️🎧</div>
+    <button class="big" id="start" disabled>Loading model…</button>
+    <div id="status">Downloading the hand-tracking model…</div>
+  </div>
+</div>
+
+<div class="help" id="helpPiano">
+  <div><b>How to play:</b> hold your hands like on a real piano (fingers pointing down) and <b>dip your fingertips into the keys</b>. Lift a finger above the keyboard to play the same key again.</div>
+  <div>Push down faster to play louder. Slide a finger sideways inside the keys to play a glissando.</div>
+</div>
+<div class="help hide" id="helpDJ">
+  <div><b>Right hand:</b> up/down = filter (high = bright, low = muffled) · move it further right = more echo.</div>
+  <div><b>Left hand:</b> up/down = volume · <b>make a fist ✊ = breakdown</b> (drums cut) · <b>open your hand 🖐️ = DROP!</b></div>
+  <div><b>👌 OK sign</b> with either hand = air horn.</div>
+</div>
+
+<script type="module">
+import { HandLandmarker, FilesetResolver, DrawingUtils }
+  from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+
+const $ = id => document.getElementById(id);
+const video = $("video"), canvas = $("canvas"), ctx = canvas.getContext("2d");
+const drawer = new DrawingUtils(ctx);
+let mode = "piano", landmarker, ac;
+
+// ================= UI =================
+function setMode(m) {
+  mode = m;
+  $("tabPiano").classList.toggle("on", m === "piano");
+  $("tabDJ").classList.toggle("on", m === "dj");
+  $("pianoOpts").classList.toggle("hide", m !== "piano");
+  $("djOpts").classList.toggle("hide", m !== "dj");
+  $("helpPiano").classList.toggle("hide", m !== "piano");
+  $("helpDJ").classList.toggle("hide", m !== "dj");
+  if (ac) { if (m === "dj") startBeat(); else stopBeat(); }
+}
+$("tabPiano").onclick = () => setMode("piano");
+$("tabDJ").onclick = () => setMode("dj");
+$("scale").onchange = () => { if (ac) buildKeys(); };
+$("play").onclick = () => playing ? stopBeat() : startBeat();
+$("slower").onclick = () => setBpm(bpm - 4);
+$("faster").onclick = () => setBpm(bpm + 4);
+
+// ================= Model =================
+try {
+  const files = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+  landmarker = await HandLandmarker.createFromOptions(files, {
+    baseOptions: { modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task", delegate: "GPU" },
+    runningMode: "VIDEO", numHands: 2,
+  });
+  $("start").disabled = false; $("start").textContent = "Start camera + sound";
+  $("status").textContent = "Ready! Turn your volume up. The video stays on your computer.";
+} catch (e) { $("status").textContent = "Could not load the model — check your internet and reload. (" + e.message + ")"; }
+
+$("start").onclick = async () => {
+  try {
+    ac = new AudioContext(); setupAudio();
+    const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 1280, height: 960 } });
+    video.srcObject = stream; await video.play();
+    canvas.width = video.videoWidth; canvas.height = video.videoHeight;
+    buildKeys();
+    $("overlay").classList.add("hide");
+    if (mode === "dj") startBeat();
+    requestAnimationFrame(loop);
+  } catch (e) { $("status").textContent = "Camera blocked — allow camera access and try again."; }
+};
+
+// ================= Audio graph =================
+let master, pianoBus, drumBus, musicBus, djFilter, djVol, delay, delayFb, delayWet, noiseBuf;
+const oudCache = new Map();
+function setupAudio() {
+  const comp = ac.createDynamicsCompressor(); comp.connect(ac.destination);
+  master = ac.createGain(); master.gain.value = 0.9; master.connect(comp);
+  pianoBus = ac.createGain(); pianoBus.connect(master);
+  djFilter = ac.createBiquadFilter(); djFilter.type = "lowpass"; djFilter.frequency.value = 18000; djFilter.Q.value = 6;
+  djVol = ac.createGain(); djVol.gain.value = 0.8; djVol.connect(master);
+  drumBus = ac.createGain(); musicBus = ac.createGain();
+  drumBus.connect(djFilter); musicBus.connect(djFilter); djFilter.connect(djVol);
+  delay = ac.createDelay(2); delayFb = ac.createGain(); delayWet = ac.createGain();
+  delayWet.gain.value = 0; delayFb.gain.value = 0.3;
+  djFilter.connect(delay); delay.connect(delayFb); delayFb.connect(delay); delay.connect(delayWet); delayWet.connect(djVol);
+  noiseBuf = ac.createBuffer(1, ac.sampleRate, ac.sampleRate);
+  const d = noiseBuf.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+  setBpm(bpm);
+}
+const env = (g, t, peak, a, dec) => { g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(peak, t + a); g.gain.exponentialRampToValueAtTime(0.0001, t + a + dec); };
+
+// ---------- Piano instruments ----------
+function playNote(freq, vel) {
+  const t = ac.currentTime, inst = $("instrument").value;
+  if (inst === "piano") {
+    const g = ac.createGain(); g.connect(pianoBus);
+    env(g, t, 0.35 * vel, 0.005, Math.max(0.6, 2.2 - freq / 600));
+    [[1,1],[2,.45],[3,.2],[4,.1]].forEach(([h, a]) => {
+      const o = ac.createOscillator(), og = ac.createGain(); og.gain.value = a;
+      o.frequency.value = freq * h; o.connect(og); og.connect(g); o.start(t); o.stop(t + 2.5);
+    });
+  } else if (inst === "oud") {
+    const src = ac.createBufferSource(), g = ac.createGain();
+    src.buffer = pluck(freq); g.gain.value = 0.9 * vel;
+    src.connect(g); g.connect(pianoBus); src.start(t);
+  } else {
+    const f = ac.createBiquadFilter(), g = ac.createGain(); f.type = "lowpass";
+    f.frequency.setValueAtTime(4000, t); f.frequency.exponentialRampToValueAtTime(500, t + 0.6);
+    env(g, t, 0.18 * vel, 0.01, 0.9); f.connect(g); g.connect(pianoBus);
+    [-7, 7].forEach(dt => { const o = ac.createOscillator(); o.type = "sawtooth"; o.frequency.value = freq; o.detune.value = dt; o.connect(f); o.start(t); o.stop(t + 1.1); });
+  }
+}
+function pluck(freq) { // Karplus-Strong plucked string, cached per note
+  const key = Math.round(freq * 100);
+  if (oudCache.has(key)) return oudCache.get(key);
+  const sr = ac.sampleRate, len = Math.floor(sr * 2), N = Math.max(2, Math.round(sr / freq));
+  const buf = ac.createBuffer(1, len, sr), y = buf.getChannelData(0);
+  for (let i = 0; i < N; i++) y[i] = Math.random() * 2 - 1;
+  for (let i = N; i < len; i++) y[i] = 0.4985 * (y[i - N] + y[i - N + 1 < i ? i - N + 1 : i - N]);
+  oudCache.set(key, buf); return buf;
+}
+
+// ---------- DJ beat ----------
+let bpm = 124, playing = false, step = 0, bar = 0, nextTime = 0, timer = null, drumsOn = true;
+const visQueue = [];
+const CHORDS = [[57,60,64],[53,57,60],[60,64,67],[55,59,62]]; // Am F C G
+const BASS_STEPS = [0,3,6,8,11,14];
+const mtof = m => 440 * Math.pow(2, (m - 69) / 12);
+function setBpm(v) {
+  bpm = Math.max(80, Math.min(170, v)); $("bpm").textContent = bpm + " BPM";
+  if (delay) delay.delayTime.value = (60 / bpm) * 0.75; // dotted-eighth echo
+}
+function startBeat() {
+  if (playing || !ac) return; playing = true; $("play").textContent = "⏸ Pause";
+  step = 0; bar = 0; nextTime = ac.currentTime + 0.05;
+  timer = setInterval(() => {
+    while (nextTime < ac.currentTime + 0.12) {
+      scheduleStep(step, nextTime); visQueue.push({ step, time: nextTime });
+      nextTime += 60 / bpm / 4; step = (step + 1) % 16; if (step === 0) bar++;
+    }
+  }, 25);
+}
+function stopBeat() { playing = false; clearInterval(timer); $("play").textContent = "▶ Play"; }
+function scheduleStep(s, t) {
+  if (s % 4 === 0) kick(t);
+  if (s === 4 || s === 12) clap(t);
+  hat(t, s % 4 === 2 ? 0.35 : 0.12);
+  const ch = CHORDS[bar % 4];
+  if (BASS_STEPS.includes(s)) bass(t, mtof(ch[0] - 24));
+  const arpNotes = [ch[0], ch[1], ch[2], ch[0] + 12];
+  arp(t, mtof(arpNotes[s % 4] + 12), s % 2 ? 0.04 : 0.07);
+}
+function kick(t, bus = drumBus) {
+  const o = ac.createOscillator(), g = ac.createGain(); o.connect(g); g.connect(bus);
+  o.frequency.setValueAtTime(150, t); o.frequency.exponentialRampToValueAtTime(45, t + 0.12);
+  g.gain.setValueAtTime(1, t); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.45); o.start(t); o.stop(t + 0.5);
+}
+function noise(t, type, freq, peak, dec, bus = drumBus) {
+  const src = ac.createBufferSource(), f = ac.createBiquadFilter(), g = ac.createGain();
+  src.buffer = noiseBuf; f.type = type; f.frequency.value = freq;
+  src.connect(f); f.connect(g); g.connect(bus);
+  g.gain.setValueAtTime(peak, t); g.gain.exponentialRampToValueAtTime(0.0001, t + dec); src.start(t); src.stop(t + dec + 0.05);
+}
+const clap = t => noise(t, "bandpass", 1800, 0.8, 0.18);
+const hat = (t, v) => noise(t, "highpass", 8000, v, 0.05);
+function bass(t, f) {
+  const o = ac.createOscillator(), lp = ac.createBiquadFilter(), g = ac.createGain();
+  o.type = "sawtooth"; o.frequency.value = f; lp.type = "lowpass"; lp.frequency.value = 600;
+  o.connect(lp); lp.connect(g); g.connect(musicBus); env(g, t, 0.4, 0.005, 0.2); o.start(t); o.stop(t + 0.3);
+}
+function arp(t, f, v) {
+  const o = ac.createOscillator(), g = ac.createGain(); o.type = "square"; o.frequency.value = f;
+  o.connect(g); g.connect(musicBus); env(g, t, v, 0.005, 0.12); o.start(t); o.stop(t + 0.2);
+}
+function airHorn() {
+  const t0 = ac.currentTime;
+  [[0, 0.14], [0.18, 0.14], [0.36, 0.5]].forEach(([d, len]) => {
+    const t = t0 + d, g = ac.createGain(), lp = ac.createBiquadFilter();
+    lp.type = "lowpass"; lp.frequency.value = 3200; lp.connect(g); g.connect(master);
+    g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.22, t + 0.02);
+    g.gain.setValueAtTime(0.22, t + len); g.gain.exponentialRampToValueAtTime(0.0001, t + len + 0.08);
+    [466, 470, 233].forEach(f => { const o = ac.createOscillator(); o.type = "sawtooth";
+      o.frequency.setValueAtTime(f * 0.85, t); o.frequency.exponentialRampToValueAtTime(f, t + 0.05);
+      o.connect(lp); o.start(t); o.stop(t + len + 0.1); });
+  });
+}
+function setDrums(on) {
+  if (on === drumsOn) return; drumsOn = on;
+  drumBus.gain.setTargetAtTime(on ? 1 : 0, ac.currentTime, 0.03);
+  if (on) { kick(ac.currentTime, master); noise(ac.currentTime, "highpass", 4000, 0.5, 1.6, master); }
+  flash(on ? "DROP! 💥" : "BREAKDOWN…", on ? "#ff4f8b" : "#5ad1ff");
+}
+
+// ================= Piano keyboard =================
+let keys = [], kb = {};
+const SOLFEGE = ["Do","Do♯","Ré","Ré♯","Mi","Fa","Fa♯","Sol","Sol♯","La","La♯","Si"];
+function buildKeys() {
+  const W = canvas.width, H = canvas.height, sc = $("scale").value;
+  kb = { top: H * 0.6, bottom: H * 0.93, left: W * 0.03, right: W * 0.97 };
+  const kw = kb.right - kb.left; keys = [];
+  if (sc === "chromatic") {
+    const whites = [0,2,4,5,7,9,11], n = 15, w = kw / n;
+    for (let i = 0; i < n; i++) {
+      const midi = 60 + Math.floor(i / 7) * 12 + whites[i % 7];
+      keys.push({ x: kb.left + i * w, w, black: false, freq: mtof(midi), label: SOLFEGE[midi % 12], lit: 0 });
+      if (i < n - 1 && ![2, 6].includes(i % 7))
+        keys.push({ x: kb.left + (i + 1) * w - w * 0.3, w: w * 0.6, black: true, freq: mtof(midi + 1), label: "", lit: 0 });
+    }
+  } else {
+    const def = sc === "hijaz"
+      ? { base: mtof(62), cents: [0,100,400,500,700,800,1000], names: ["Ré","Mi♭","Fa♯","Sol","La","Si♭","Do"] }
+      : { base: mtof(60), cents: [0,200,350,500,700,900,1050], names: ["Do","Ré","Mi½♭","Fa","Sol","La","Si½♭"] };
+    const n = 15, w = kw / n;
+    for (let i = 0; i < n; i++) {
+      const c = Math.floor(i / 7) * 1200 + def.cents[i % 7];
+      keys.push({ x: kb.left + i * w, w, black: false, freq: def.base * Math.pow(2, c / 1200), label: def.names[i % 7], lit: 0 });
+    }
+  }
+}
+function keyAt(x, y) {
+  const blackH = (kb.bottom - kb.top) * 0.6;
+  if (y < kb.top + blackH) { const b = keys.find(k => k.black && x >= k.x && x <= k.x + k.w); if (b) return b; }
+  return keys.find(k => !k.black && x >= k.x && x <= k.x + k.w) || null;
+}
+function drawKeys(now) {
+  const h = kb.bottom - kb.top;
+  for (const black of [false, true]) for (const k of keys) {
+    if (k.black !== black) continue;
+    const glow = Math.max(0, 1 - (now - k.lit) / 400), kh = black ? h * 0.6 : h;
+    ctx.fillStyle = black ? `rgba(${30 + 225 * glow},${20 + 59 * glow},${50 + 89 * glow},0.95)`
+                          : `rgba(255,${255 - 48 * glow},${255 - 192 * glow},${0.55 + 0.4 * glow})`;
+    ctx.strokeStyle = "#0008"; ctx.lineWidth = 2;
+    ctx.fillRect(k.x + 1, kb.top, k.w - 2, kh); ctx.strokeRect(k.x + 1, kb.top, k.w - 2, kh);
+    if (k.label) { ctx.fillStyle = "#1c1536"; ctx.font = `800 ${Math.round(h * 0.11)}px "Baloo 2", sans-serif`;
+      ctx.textAlign = "center"; ctx.fillText(k.label, k.x + k.w / 2, kb.bottom - h * 0.08); }
+  }
+}
+
+// ================= Shared helpers =================
+const TIPS = [4, 8, 12, 16, 20];
+const tipState = new Map();
+const notesFx = [];
+let banner = null;
+function flash(text, color) { banner = { text, color, t: performance.now() }; }
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+function fingersUp(lm) {
+  const up = (tip, pip) => dist(lm[tip], lm[0]) > dist(lm[pip], lm[0]) * 1.1;
+  return { index: up(8,6), middle: up(12,10), ring: up(16,14), pinky: up(20,18) };
+}
+const isFist = lm => { const f = fingersUp(lm); return !f.index && !f.middle && !f.ring && !f.pinky; };
+const isOpen = lm => { const f = fingersUp(lm); return f.index && f.middle && f.ring && f.pinky && dist(lm[4], lm[8]) > dist(lm[0], lm[9]) * 0.5; };
+const isOK = lm => { const f = fingersUp(lm); return dist(lm[4], lm[8]) < dist(lm[0], lm[9]) * 0.25 && f.middle && f.ring && f.pinky; };
+const clamp01 = v => Math.max(0, Math.min(1, v));
+
+// ================= Main loop =================
+let lastTime = -1;
+function loop(now) {
+  if (video.currentTime !== lastTime) {
+    lastTime = video.currentTime;
+    const res = landmarker.detectForVideo(video, now);
+    const W = canvas.width, H = canvas.height;
+    ctx.save(); ctx.setTransform(-1, 0, 0, 1, W, 0);
+    ctx.drawImage(video, 0, 0, W, H);
+    ctx.fillStyle = "#0f0b1f66"; ctx.fillRect(0, 0, W, H);
+    for (const lm of res.landmarks) {
+      drawer.drawConnectors(lm, HandLandmarker.HAND_CONNECTIONS, { color: "#ffffff88", lineWidth: 3 });
+      drawer.drawLandmarks(lm, { color: "#ffcf3f", radius: 3 });
+    }
+    ctx.restore();
+    const hands = res.landmarks.map(lm => lm.map(p => ({ x: (1 - p.x) * W, y: p.y * H })));
+    if (mode === "piano") pianoFrame(hands, now); else djFrame(hands, now);
+    drawFx(now);
+  }
+  requestAnimationFrame(loop);
+}
+
+function pianoFrame(hands, now) {
+  drawKeys(now);
+  const H = canvas.height;
+  for (let hi = 0; hi < 2; hi++) for (const tip of TIPS) {
+    const id = hi + "-" + tip, st = tipState.get(id) || { armed: false, inside: false, key: null, py: 0 };
+    tipState.set(id, st);
+    const p = hands[hi]?.[tip];
+    if (!p) { st.armed = false; st.inside = false; st.key = null; continue; }
+    const inside = p.y >= kb.top && p.y <= kb.bottom + 30 && p.x >= kb.left && p.x <= kb.right;
+    if (!inside) { if (p.y < kb.top - 12) st.armed = true; st.inside = false; st.key = null; }
+    else {
+      const k = keyAt(p.x, p.y);
+      if (k && !st.inside && st.armed) {
+        const vel = Math.max(0.35, Math.min(1, 0.35 + (p.y - st.py) / (H * 0.04)));
+        hit(k, vel, now); st.armed = false;
+      } else if (k && st.inside && st.key && k !== st.key) hit(k, 0.6, now);
+      st.inside = true; st.key = k;
+    }
+    st.py = p.y;
+    ctx.fillStyle = st.inside ? "#ff4f8b" : "#ffcf3f";
+    ctx.beginPath(); ctx.arc(p.x, p.y, 9, 0, Math.PI * 2); ctx.fill();
+  }
+}
+function hit(k, vel, now) {
+  playNote(k.freq, vel); k.lit = now;
+  notesFx.push({ x: k.x + k.w / 2, y: kb.top, vy: -3 - Math.random() * 2, life: 1, ch: Math.random() < 0.5 ? "♪" : "♫",
+                 color: ["#ffcf3f", "#ff4f8b", "#5ad1ff", "#7dff7a"][Math.floor(Math.random() * 4)] });
+}
+
+const dj = { filter: 1, echo: 0, vol: 0.8, fistCount: 0, openCount: 0, okCount: 0, lastHorn: 0, pulse: 0, curStep: 0 };
+function djFrame(hands, now) {
+  const W = canvas.width, H = canvas.height;
+  let left = null, right = null;
+  if (hands.length === 2) { [left, right] = hands[0][0].x < hands[1][0].x ? hands : [hands[1], hands[0]]; }
+  else if (hands.length === 1) { if (hands[0][0].x < W / 2) left = hands[0]; else right = hands[0]; }
+
+  if (right) {
+    dj.filter = clamp01(1 - (right[9].y / H - 0.1) / 0.75);
+    dj.echo = clamp01((right[9].x / W - 0.55) / 0.4);
+    djFilter.frequency.setTargetAtTime(200 * Math.pow(90, dj.filter), ac.currentTime, 0.05);
+    delayWet.gain.setTargetAtTime(dj.echo * 0.6, ac.currentTime, 0.05);
+    delayFb.gain.setTargetAtTime(0.2 + dj.echo * 0.35, ac.currentTime, 0.05);
+  }
+  if (left) {
+    const lm = left.map(p => ({ x: p.x / W, y: p.y / H }));
+    dj.fistCount = isFist(lm) ? dj.fistCount + 1 : 0;
+    dj.openCount = isOpen(lm) ? dj.openCount + 1 : 0;
+    if (dj.fistCount === 4) setDrums(false);
+    if (dj.openCount === 4) setDrums(true);
+    if (!dj.fistCount) { dj.vol = clamp01(1 - (left[9].y / H - 0.1) / 0.75); djVol.gain.setTargetAtTime(dj.vol, ac.currentTime, 0.05); }
+  }
+  const ok = hands.some(h => isOK(h.map(p => ({ x: p.x / W, y: p.y / H }))));
+  dj.okCount = ok ? dj.okCount + 1 : 0;
+  if (dj.okCount === 3 && now - dj.lastHorn > 1200) { dj.lastHorn = now; airHorn(); flash("📯 AIR HORN!", "#ffcf3f"); }
+
+  // beat-synced visuals
+  while (visQueue.length && visQueue[0].time <= ac.currentTime) {
+    const v = visQueue.shift(); dj.curStep = v.step; if (v.step % 4 === 0 && drumsOn) dj.pulse = 1;
+  }
+  dj.pulse *= 0.88;
+  ctx.fillStyle = `rgba(255,79,139,${dj.pulse * 0.18})`; ctx.fillRect(0, 0, W, H);
+
+  // step lights
+  const sw = W * 0.035, sx = W / 2 - sw * 8;
+  for (let s = 0; s < 16; s++) {
+    ctx.fillStyle = s === dj.curStep && playing ? "#ffcf3f" : s % 4 === 0 ? "#ffffff55" : "#ffffff22";
+    ctx.beginPath(); ctx.arc(sx + s * sw + sw / 2, H * 0.06, sw * 0.32, 0, Math.PI * 2); ctx.fill();
+  }
+  meter(W * 0.03, "VOLUME", dj.vol, "#7dff7a");
+  meter(W * 0.97 - W * 0.04, "FILTER", dj.filter, "#5ad1ff");
+  // echo bar
+  const ex = W * 0.55, ew = W * 0.38, ey = H * 0.94;
+  ctx.fillStyle = "#ffffff22"; ctx.fillRect(ex, ey, ew, H * 0.025);
+  ctx.fillStyle = "#ff9f5a"; ctx.fillRect(ex, ey, ew * dj.echo, H * 0.025);
+  label("ECHO →", ex, ey - 8, "left");
+  if (!drumsOn) label("Open your left hand 🖐️ to DROP", W / 2, H * 0.14, "center", "#5ad1ff");
+  // hand cursors
+  for (const [h, c] of [[left, "#7dff7a"], [right, "#5ad1ff"]]) if (h) {
+    ctx.strokeStyle = c; ctx.lineWidth = 5; ctx.beginPath();
+    ctx.arc(h[9].x, h[9].y, 30 + dj.pulse * 20, 0, Math.PI * 2); ctx.stroke();
+  }
+}
+function meter(x, name, v, color) {
+  const H = canvas.height, w = canvas.width * 0.04, top = H * 0.15, h = H * 0.7;
+  ctx.fillStyle = "#ffffff22"; ctx.fillRect(x, top, w, h);
+  ctx.fillStyle = color; ctx.fillRect(x, top + h * (1 - v), w, h * v);
+  label(name, x + w / 2, top - 10, "center");
+}
+function label(text, x, y, align, color = "#fff") {
+  ctx.font = `800 ${Math.round(canvas.height * 0.03)}px "Baloo 2", sans-serif`;
+  ctx.textAlign = align; ctx.fillStyle = color; ctx.fillText(text, x, y);
+}
+function drawFx(now) {
+  for (let i = notesFx.length - 1; i >= 0; i--) {
+    const n = notesFx[i]; n.y += n.vy; n.x += Math.sin(n.y / 20) * 1.5; n.life -= 0.015;
+    if (n.life <= 0) { notesFx.splice(i, 1); continue; }
+    ctx.globalAlpha = n.life; ctx.fillStyle = n.color; ctx.textAlign = "center";
+    ctx.font = `${Math.round(canvas.height * 0.06)}px serif`; ctx.fillText(n.ch, n.x, n.y);
+  }
+  ctx.globalAlpha = 1;
+  if (banner) {
+    const t = (now - banner.t) / 1000;
+    if (t > 1.2) banner = null;
+    else {
+      const s = 1 + Math.max(0, 0.3 - t);
+      ctx.save(); ctx.globalAlpha = Math.min(1, (1.2 - t) * 3);
+      ctx.translate(canvas.width / 2, canvas.height * 0.45); ctx.scale(s, s);
+      ctx.font = `800 ${Math.round(canvas.height * 0.11)}px "Baloo 2", sans-serif`;
+      ctx.textAlign = "center"; ctx.lineWidth = 10; ctx.strokeStyle = "#000a";
+      ctx.strokeText(banner.text, 0, 0); ctx.fillStyle = banner.color; ctx.fillText(banner.text, 0, 0);
+      ctx.restore();
+    }
+  }
+}
+</script>
+</body>
+</html>
